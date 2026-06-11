@@ -441,7 +441,6 @@ def main() -> None:
         print("  No PR slots in stack. Nothing to do.")
         sys.exit(0)
     resolve_branches(stack, prs_by_number)
-    print()
     # Stack table
     idx_w = len(str(len(stack)))
     br_w = max(len(e.branch) for e in stack)
@@ -466,17 +465,13 @@ def main() -> None:
             f"  {idx}  {_d(e.hash[:10])} {_d(tip_raw)}{tip_pad}  {_c(e.branch.ljust(br_w))}  {pr_col}{pr_pad}"
         )
     print(f"  {rule}")
-    print()
     _section("Pushing")
     push_and_sync_prs(stack, repo, pr_template, prs_by_branch)
-    print()
     _section("Fixing base branches")
     prs_by_branch, prs_by_number = fetch_existing_prs(repo)
     fix_base_branches(stack, repo, prs_by_number)
-    print()
     _section("Updating descriptions")
     update_stack_descriptions(stack, repo, prs_by_branch, prs_by_number)
-    print()
     print(
         _ok(
             _b("Done")
