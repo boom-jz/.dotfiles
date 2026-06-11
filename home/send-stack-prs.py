@@ -299,7 +299,11 @@ def push_and_sync_prs(
         print(f"{push_col}{' ' * (push_w - len(push_label))}", end="  ", flush=True)
 
         if entry.pr_number is not None:
-            # sl pr link is source of truth — link is already on this commit.
+            # Move sl pr link to the new PR head when push advanced the tip.
+            if entry.push_hash != entry.hash and entry.pr_linked:
+                run(["sl", "pr", "unlink", "-r", entry.hash, entry.pr_number])
+                run(["sl", "pr", "link", "-r", entry.push_hash, entry.pr_number])
+                entry.hash = entry.push_hash
             print(_d("exists"))
             continue
 
@@ -326,8 +330,9 @@ def push_and_sync_prs(
         )
         pr_number = parse_pr_number_from_url(pr_url)
         print(_ok(f"created {_y(_link(pr_url, '#' + pr_number))}"))
-        run(["sl", "pr", "link", "-r", entry.hash, pr_number])
+        run(["sl", "pr", "link", "-r", entry.push_hash, pr_number])
         entry.pr_number = pr_number
+        entry.hash = entry.push_hash
         entry.pr_linked = True
 
 
