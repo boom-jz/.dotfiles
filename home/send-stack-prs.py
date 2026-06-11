@@ -86,8 +86,8 @@ def run(args: list[str], *, stderr=None) -> None:
 
 @dataclass
 class StackEntry:
-    hash: str        # identity commit (where sl pr link lives)
-    push_hash: str   # tip pushed to branch (last commit before next slot, or HEAD)
+    hash: str  # identity commit (where sl pr link lives)
+    push_hash: str  # tip pushed to branch (last commit before next slot, or HEAD)
     pr_number: Optional[str]
     pr_linked: bool  # True when pr_number was read from sl pr link on this commit
     desc: str
@@ -127,9 +127,7 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
     push_hash = last commit before the next slot, or HEAD for the final slot.
     Commits between slots are folded into the lower slot's push range.
     """
-    slot_indices = [
-        i for i, (h, pr, d) in enumerate(all_commits) if pr.strip()
-    ]
+    slot_indices = [i for i, (h, pr, d) in enumerate(all_commits) if pr.strip()]
 
     entries = []
     for j, idx in enumerate(slot_indices):
@@ -214,7 +212,9 @@ def ensure_head_is_pr_slot(
 
     if stack:
         # The previous last slot was pushing up to HEAD; trim it to just before HEAD.
-        stack[-1].push_hash = all_commits[-2][0] if len(all_commits) >= 2 else stack[-1].hash
+        stack[-1].push_hash = (
+            all_commits[-2][0] if len(all_commits) >= 2 else stack[-1].hash
+        )
 
     return stack + [new_entry]
 
@@ -517,7 +517,9 @@ def main() -> None:
         pr_raw = f"#{e.pr_number}" if e.pr_number else "(new)"
         tip_raw = f"→{e.push_hash[:8]}" if e.push_hash != e.hash else ""
         idx = _d(str(i + 1).rjust(idx_w))
-        url = (prs_by_number.get(e.pr_number) or {}).get("url", "") if e.pr_number else ""
+        url = (
+            (prs_by_number.get(e.pr_number) or {}).get("url", "") if e.pr_number else ""
+        )
         pr_link = _link(url, pr_raw) if url else pr_raw
         pr_col = _y(pr_link) if e.pr_number else _d(pr_raw)
         pr_pad = " " * (pr_w - len(pr_raw))
