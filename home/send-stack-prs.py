@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 BEGIN_STACK = "<!--- BEGIN PR STACK DESCRIPTION SECTION --->"
@@ -13,28 +14,99 @@ END_STACK = "<!---  END PR STACK DESCRIPTION SECTION --->"
 
 DEFAULT_BRANCH = "main"
 
+# ── terminal colors ──────────────────────────────────────────────────────────
+_TTY = sys.stdout.isatty()
+
+
+def _esc(*codes: int) -> str:
+    return f"\033[{';'.join(map(str, codes))}m" if _TTY else ""
+
+
+RESET = _esc(0)
+BOLD = _esc(1)
+DIM = _esc(2)
+GREEN = _esc(32)
+YELLOW = _esc(33)
+CYAN = _esc(36)
+BOLD_GREEN = _esc(1, 32)
+
+
+def _g(t: str) -> str:
+    return f"{GREEN}{t}{RESET}"
+
+
+def _y(t: str) -> str:
+    return f"{YELLOW}{t}{RESET}"
+
+
+def _c(t: str) -> str:
+    return f"{CYAN}{t}{RESET}"
+
+
+def _b(t: str) -> str:
+    return f"{BOLD}{t}{RESET}"
+
+
+def _d(t: str) -> str:
+    return f"{DIM}{t}{RESET}"
+
+
+def _ok(t: str) -> str:
+    return f"{BOLD_GREEN}✓{RESET} {t}"
+
+
+def _link(url: str, text: str) -> str:
+    if not _TTY:
+        return text
+    return f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
+
+
+def _section(title: str) -> None:
+    print(f"{_b('▸')} {_b(title)}")
+
+
+# ── subprocess helpers ───────────────────────────────────────────────────────
+
 
 def cmd(args: list[str]) -> str:
     return subprocess.check_output(args).decode("utf-8").strip()
 
 
-def run(args: list[str]) -> None:
-    subprocess.run(args, check=True)
+def run(args: list[str], *, stderr=None) -> None:
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=stderr)
+
+
+# ── data model ───────────────────────────────────────────────────────────────
 
 
 @dataclass
 class StackEntry:
-    hash: str        # bookmark/PR-linked commit (identity for this slot)
-    push_hash: str   # tip to push to (= last commit before next slot, or HEAD for last slot)
-    bookmark: str    # sapling local bookmark (may be empty after rebase)
+    hash: str  # bookmark/PR-linked commit (identity for this slot)
+    push_hash: (
+        str  # tip to push to (= last commit before next slot, or HEAD for last slot)
+    )
+    bookmark: str  # sapling local bookmark (may be empty after rebase)
     pr_number: Optional[str]
     desc: str
     branch: str = field(default="")  # resolved git branch name
 
 
+# ── stack building ───────────────────────────────────────────────────────────
+
+
 def get_all_stack_commits() -> list[tuple[str, str, str, str]]:
     """Return ALL commits in stack bottom→top as (hash, pr_number, bookmarks_raw, desc)."""
-    raw = cmd(["sl", "log", "-r", "bottom()::.", "-y", "-T", "{node},{github_pull_request_number},{bookmarks},{desc}\n"])
+    raw = cmd(
+        [
+            "sl",
+            "log",
+            "-r",
+            "bottom()::.",
+            "-y",
+            "-T",
+            "{node},{github_pull_request_number},{bookmarks},{desc|firstline}\n",
+        ]
+    )
     result = []
     for line in raw.splitlines():
         if not line:
@@ -53,8 +125,7 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
     the lower PR's branch), or the last commit in the stack for the final slot.
     """
     slot_indices = [
-        i for i, (h, pr, bm, d) in enumerate(all_commits)
-        if bm.strip() or pr.strip()
+        i for i, (h, pr, bm, d) in enumerate(all_commits) if bm.strip() or pr.strip()
     ]
 
     entries = []
@@ -69,7 +140,11 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
         else:
             push_hash = all_commits[-1][0]
 
-        entries.append(StackEntry(hash=h, push_hash=push_hash, bookmark=bookmark, pr_number=pr, desc=desc))
+        entries.append(
+            StackEntry(
+                hash=h, push_hash=push_hash, bookmark=bookmark, pr_number=pr, desc=desc
+            )
+        )
 
     return entries
 
@@ -87,20 +162,30 @@ def resolve_branches(stack: list[StackEntry], prs_by_number: dict[str, dict]) ->
             entry.branch = entry.bookmark
         elif entry.pr_number and entry.pr_number in prs_by_number:
             entry.branch = prs_by_number[entry.pr_number]["headRefName"]
-            print(f"  {entry.hash[:10]}: no local bookmark, using PR #{entry.pr_number} branch {entry.branch!r}")
+            url = prs_by_number[entry.pr_number].get("url", "")
+            pr_link = (
+                _link(url, f"#{entry.pr_number}") if url else f"#{entry.pr_number}"
+            )
+            print(
+                f"  {_d(entry.hash[:10])}  no bookmark → using {_c(entry.branch)} from PR {_y(pr_link)}"
+            )
         else:
             entry.branch = f"book-{entry.hash[:8]}"
-            print(f"  {entry.hash[:10]}: no bookmark or PR, creating bookmark {entry.branch!r}")
-            run(["sl", "bookmark", entry.branch])
+            print(f"  {_d(entry.hash[:10])}  creating bookmark {_c(entry.branch)}")
+            run(["sl", "bookmark", "-r", entry.hash, entry.branch])
 
 
-def ensure_head_is_pr_slot(all_commits: list[tuple], stack: list[StackEntry]) -> list[StackEntry]:
+def ensure_head_is_pr_slot(
+    all_commits: list[tuple], stack: list[StackEntry]
+) -> list[StackEntry]:
     """If HEAD is not covered by any slot, add it (creating a bookmark if needed)."""
     head_hash = all_commits[-1][0] if all_commits else ""
-    if any(e.push_hash == head_hash for e in stack):
+    if any(e.hash == head_hash for e in stack):
         return stack
 
-    head_pr = cmd(["sl", "log", "-r", ".", "-T", "{github_pull_request_number}"]).strip()
+    head_pr = cmd(
+        ["sl", "log", "-r", ".", "-T", "{github_pull_request_number}"]
+    ).strip()
     head_bm = cmd(["sl", "log", "-r", ".", "-T", "{bookmarks}"]).strip()
 
     if head_pr or head_bm:
@@ -108,14 +193,28 @@ def ensure_head_is_pr_slot(all_commits: list[tuple], stack: list[StackEntry]) ->
         return build_stack(all_commits)
 
     new_bookmark = f"book-{head_hash[:8]}"
-    print(f"HEAD has no bookmark — creating {new_bookmark}")
+    print(f"  HEAD has no bookmark — creating {_c(new_bookmark)}")
     run(["sl", "bookmark", new_bookmark])
     return build_stack(get_all_stack_commits())
 
 
+# ── PR sync ──────────────────────────────────────────────────────────────────
+
+
 def fetch_existing_prs(repo: str) -> tuple[dict[str, dict], dict[str, dict]]:
     """Returns (by_branch, by_number) for all open PRs."""
-    data = json.loads(cmd(["sl", "pr", "list", "-y", "--json", "number,body,headRefName,baseRefName"]))
+    data = json.loads(
+        cmd(
+            [
+                "sl",
+                "pr",
+                "list",
+                "-y",
+                "--json",
+                "number,body,headRefName,baseRefName,url",
+            ]
+        )
+    )
     by_branch = {pr["headRefName"]: pr for pr in data}
     by_number = {str(pr["number"]): pr for pr in data}
     return by_branch, by_number
@@ -128,60 +227,164 @@ def parse_pr_number_from_url(url: str) -> str:
     return match.group(1)
 
 
-def push_and_sync_prs(stack: list[StackEntry], repo: str, pr_template: str, prs_by_branch: dict) -> None:
-    for i, entry in enumerate(stack):
-        print(f"Pushing {entry.branch} → {entry.push_hash[:10]} ({entry.hash[:10]})...")
-        run(["sl", "push", "-r", entry.push_hash, "--to", entry.branch, "-f"])
+def push_and_sync_prs(
+    stack: list[StackEntry], repo: str, pr_template: str, prs_by_branch: dict
+) -> None:
+    n = len(stack)
+    idx_w = len(f"[{n}/{n}]")
+    pr_w = max((len(f"#{e.pr_number}") if e.pr_number else len("(new)")) for e in stack)
+    br_w = max(len(e.branch) for e in stack)
+    push_w = len("no changes")
+
+    for i, entry in reversed(list(enumerate(stack))):
+        idx_tag = _d(f"[{i + 1}/{n}]".ljust(idx_w))
+        pr_label = f"#{entry.pr_number}" if entry.pr_number else "(new)"
+        pr_data = prs_by_branch.get(entry.branch) or {}
+        url = pr_data.get("url", "")
+        pr_link = _link(url, pr_label) if url else pr_label
+        pr_pad = " " * (pr_w - len(pr_label))
+        print(
+            f"  {idx_tag} {_y(pr_link)}{pr_pad}  {_c(entry.branch.ljust(br_w))}  {_d('→')} {_d(entry.push_hash[:10])}",
+            end="  ",
+            flush=True,
+        )
+
+        result = subprocess.run(
+            ["sl", "push", "-r", entry.push_hash, "--to", entry.branch, "-f"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        push_err = result.stderr.decode().lower()
+        pushed = not any(
+            p in push_err
+            for p in (
+                "no changes",
+                "nothing to push",
+                "no new changes",
+                "everything up-to-date",
+            )
+        )
+        push_label = "pushed" if pushed else "no changes"
+        push_col = _g(push_label) if pushed else _d(push_label)
+        print(f"{push_col}{' ' * (push_w - len(push_label))}", end="  ", flush=True)
 
         if entry.pr_number is not None or entry.branch in prs_by_branch:
             if entry.pr_number is None:
                 entry.pr_number = str(prs_by_branch[entry.branch]["number"])
-            print(f"  PR #{entry.pr_number} already exists.")
+            print(_d("exists"))
             continue
 
         base = stack[i - 1].branch if i > 0 else DEFAULT_BRANCH
         title = (entry.desc or "untitled").split("\n")[0]
-        print(f"  Creating PR: {title!r} (base={base})")
-        pr_url = cmd([
-            "gh", "pr", "create",
-            "--repo", repo,
-            "--head", entry.branch,
-            "--base", base,
-            "--title", title,
-            "--body", pr_template,
-            "--draft",
-        ])
+        pr_url = cmd(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                repo,
+                "--head",
+                entry.branch,
+                "--base",
+                base,
+                "--title",
+                title,
+                "--body",
+                pr_template,
+                "--draft",
+            ]
+        )
         pr_number = parse_pr_number_from_url(pr_url)
-        print(f"  Created PR #{pr_number}: {pr_url}")
+        print(_ok(f"created {_y(_link(pr_url, '#' + pr_number))}"))
         run(["sl", "pr", "link", "-r", entry.hash, pr_number])
         entry.pr_number = pr_number
 
 
-def fix_base_branches(stack: list[StackEntry], repo: str) -> None:
-    print("Fixing base branches...")
-    for i in range(1, len(stack)):
+def fix_base_branches(stack: list[StackEntry], repo: str, prs_by_number: dict) -> None:
+    slots = list(range(1, len(stack)))
+    n = len(slots)
+    if not n:
+        return
+    idx_w = len(f"[{n}/{n}]")
+    pr_w = max(len(f"#{stack[i].pr_number}") for i in slots)
+    br_w = max(len(stack[i].branch) for i in slots)
+
+    for j, i in enumerate(slots, 1):
         entry = stack[i]
         expected_base = stack[i - 1].branch
+        idx_tag = _d(f"[{j}/{n}]".ljust(idx_w))
+        pr_label = f"#{entry.pr_number}"
+        url = (prs_by_number.get(entry.pr_number) or {}).get("url", "")
+        pr_link = _link(url, pr_label) if url else pr_label
+        pr_pad = " " * (pr_w - len(pr_label))
+        print(
+            f"  {idx_tag} {_y(pr_link)}{pr_pad}  {_c(entry.branch.ljust(br_w))}",
+            end="  ",
+            flush=True,
+        )
         current_base = json.loads(
-            cmd(["gh", "pr", "view", entry.pr_number, "--json", "baseRefName", "--repo", repo])
+            cmd(
+                [
+                    "gh",
+                    "pr",
+                    "view",
+                    entry.pr_number,
+                    "--json",
+                    "baseRefName",
+                    "--repo",
+                    repo,
+                ]
+            )
         )["baseRefName"]
         if current_base != expected_base:
-            print(f"  PR #{entry.pr_number}: base {current_base!r} → {expected_base!r}")
-            run(["gh", "pr", "edit", entry.pr_number, "--base", expected_base, "--repo", repo])
+            print(f"{_d(current_base)} → {_c(expected_base)}", end="  ", flush=True)
+            run(
+                [
+                    "gh",
+                    "pr",
+                    "edit",
+                    entry.pr_number,
+                    "--base",
+                    expected_base,
+                    "--repo",
+                    repo,
+                ]
+            )
+            print(_ok("updated"))
+        else:
+            print(_d("ok"))
 
 
-def update_stack_descriptions(stack: list[StackEntry], repo: str, prs_by_branch: dict, prs_by_number: dict) -> None:
-    print("Updating PR descriptions...")
+def update_stack_descriptions(
+    stack: list[StackEntry], repo: str, prs_by_branch: dict, prs_by_number: dict
+) -> None:
     pr_numbers = [e.pr_number for e in stack]
+    n = len(stack)
+    idx_w = len(f"[{n}/{n}]")
+    pr_w = max(len(f"#{e.pr_number}") for e in stack)
+    br_w = max(len(e.branch) for e in stack)
 
-    for entry in stack:
+    for j, entry in enumerate(stack, 1):
+        idx_tag = _d(f"[{j}/{n}]".ljust(idx_w))
+        pr_label = f"#{entry.pr_number}"
+        url = (
+            prs_by_branch.get(entry.branch) or prs_by_number.get(entry.pr_number) or {}
+        ).get("url", "")
+        pr_link = _link(url, pr_label) if url else pr_label
+        pr_pad = " " * (pr_w - len(pr_label))
+        print(
+            f"  {idx_tag} {_y(pr_link)}{pr_pad}  {_c(entry.branch.ljust(br_w))}",
+            end="  ",
+            flush=True,
+        )
         existing = prs_by_branch.get(entry.branch) or prs_by_number.get(entry.pr_number)
         body = existing["body"] if existing else ""
 
         begin = body.find(BEGIN_STACK)
         end = body.rfind(END_STACK)
         if begin != -1 and end != -1:
-            body = body[:begin] + body[end + len(END_STACK):]
+            body = body[:begin] + body[end + len(END_STACK) :]
 
         stack_section = ""
         if len(stack) > 1:
@@ -193,39 +396,89 @@ def update_stack_descriptions(stack: list[StackEntry], repo: str, prs_by_branch:
                     stack_section += f"* #{pr}\n"
             stack_section += f"\n---\n\n{END_STACK}\n\n"
 
-        run(["gh", "pr", "edit", entry.pr_number, "--body", stack_section + body, "--repo", repo])
+        run(
+            [
+                "gh",
+                "pr",
+                "edit",
+                entry.pr_number,
+                "--body",
+                stack_section + body,
+                "--repo",
+                repo,
+            ]
+        )
+        print(_ok("updated"))
+
+
+# ── main ─────────────────────────────────────────────────────────────────────
 
 
 def main() -> None:
     repo = cmd(["sl", "config", "paths.default"])
 
-    with open("pull_request_template.md") as f:
-        pr_template = f.read()
+    pr_template = ""
+    home = Path.home()
+    search = Path.cwd()
+    while True:
+        candidate = search / "pull_request_template.md"
+        if candidate.exists():
+            pr_template = candidate.read_text()
+            break
+        if search == home or search.parent == search:
+            break
+        search = search.parent
 
     # Pre-fetch PR metadata before any pushes (preserves existing bodies)
     prs_by_branch, prs_by_number = fetch_existing_prs(repo)
 
     all_commits = get_all_stack_commits()
     stack = build_stack(all_commits)
+
+    _section("Resolving branches")
     stack = ensure_head_is_pr_slot(all_commits, stack)
-
     if not stack:
-        print("No PR slots in stack. Nothing to do.")
+        print("  No PR slots in stack. Nothing to do.")
         sys.exit(0)
-
-    print("Resolving branches...")
     resolve_branches(stack, prs_by_number)
-
-    print(f"\nStack ({len(stack)} PR slot(s)):")
-    for e in stack:
-        tip = f" tip={e.push_hash[:10]}" if e.push_hash != e.hash else ""
-        print(f"  {e.hash[:10]}{tip}  [{e.branch}]  PR#{e.pr_number or '(new)'}  {e.desc.split(chr(10))[0][:60]}")
-
+    # Stack table
+    idx_w = len(str(len(stack)))
+    br_w = max(len(e.branch) for e in stack)
+    pr_w = max(len(f"#{e.pr_number}") if e.pr_number else len("(new)") for e in stack)
+    rule = _d("─" * (idx_w + 2 + 10 + 2 + br_w + 2 + pr_w))
+    print(
+        f"  {_b('Stack')}  {_d(str(len(stack)) + ' PR' + ('s' if len(stack) != 1 else ''))}"
+    )
+    print(f"  {rule}")
+    for i, e in enumerate(stack):
+        pr_raw = f"#{e.pr_number}" if e.pr_number else "(new)"
+        tip_raw = f"→{e.push_hash[:8]}" if e.push_hash != e.hash else ""
+        idx = _d(str(i + 1).rjust(idx_w))
+        url = (
+            (prs_by_number.get(e.pr_number) or {}).get("url", "") if e.pr_number else ""
+        )
+        pr_link = _link(url, pr_raw) if url else pr_raw
+        pr_col = _y(pr_link) if e.pr_number else _d(pr_raw)
+        pr_pad = " " * (pr_w - len(pr_raw))
+        tip_pad = " " * (9 - len(tip_raw))
+        print(
+            f"  {idx}  {_d(e.hash[:10])} {_d(tip_raw)}{tip_pad}  {_c(e.branch.ljust(br_w))}  {pr_col}{pr_pad}"
+        )
+    print(f"  {rule}")
+    _section("Pushing")
     push_and_sync_prs(stack, repo, pr_template, prs_by_branch)
-    fix_base_branches(stack, repo)
+    _section("Fixing base branches")
+    prs_by_branch, prs_by_number = fetch_existing_prs(repo)
+    fix_base_branches(stack, repo, prs_by_number)
+    _section("Updating descriptions")
     update_stack_descriptions(stack, repo, prs_by_branch, prs_by_number)
-
-    print(f"\nDone. {len(stack)} PR(s) synced.")
+    print(
+        _ok(
+            _b("Done")
+            + "  "
+            + _d(str(len(stack)) + " PR" + ("s" if len(stack) != 1 else "") + " synced")
+        )
+    )
 
 
 if __name__ == "__main__":
