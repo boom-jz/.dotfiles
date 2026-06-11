@@ -459,8 +459,50 @@ def main() -> None:
         action="store_true",
         help="Create a new PR at HEAD if none exists there (default: push-only, error if any slot lacks a PR)",
     )
+    parser.add_argument(
+        "-r",
+        "--relink",
+        nargs=2,
+        metavar=("HASH", "PR"),
+        help="Unlink PR from its current commit and relink to HASH",
+    )
     args = parser.parse_args()
     create_mode: bool = args.create
+
+    if args.relink:
+        commit_hash, pr_number = args.relink
+        raw = cmd(
+            [
+                "sl",
+                "log",
+                "-r",
+                "draft()",
+                "-y",
+                "-T",
+                "{node},{github_pull_request_number}\n",
+            ]
+        )
+        old_hash = next(
+            (
+                h
+                for line in raw.splitlines()
+                if line
+                for h, pr in [line.split(",", 1)]
+                if pr.strip() == pr_number
+            ),
+            None,
+        )
+        if not old_hash:
+            print(f"  {_y('error')}: no draft commit found linked to PR #{pr_number}")
+            sys.exit(1)
+        run(["sl", "pr", "unlink", "-r", old_hash])
+        run(["sl", "pr", "link", "-r", commit_hash, pr_number])
+        print(
+            _ok(
+                f"relinked {_y('#' + pr_number)} {_d(old_hash[:10])} → {_d(commit_hash[:10])}"
+            )
+        )
+        sys.exit(0)
 
     repo = cmd(["sl", "config", "paths.default"])
 
