@@ -192,6 +192,13 @@ def ensure_head_is_pr_slot(
         # HEAD already has identity info — rebuild stack to pick it up
         return build_stack(all_commits)
 
+    # HEAD has no explicit identity (no bookmark, no linked PR).
+    # Bookmarks define PR boundaries — fold HEAD into the last slot when any
+    # bookmark exists. Only bootstrap a new slot when there are no bookmarks
+    # at all (treat HEAD as the sole PR).
+    if any(e.bookmark for e in stack):
+        return stack
+
     new_bookmark = f"book-{head_hash[:8]}"
     print(f"  HEAD has no bookmark — creating {_c(new_bookmark)}")
     run(["sl", "bookmark", new_bookmark])
@@ -384,7 +391,9 @@ def update_stack_descriptions(
         begin = body.find(BEGIN_STACK)
         end = body.rfind(END_STACK)
         if begin != -1 and end != -1:
-            body = body[:begin] + body[end + len(END_STACK) :]
+            before = body[:begin].rstrip("\n")
+            after = body[end + len(END_STACK):].lstrip("\n")
+            body = (before + "\n\n" if before else "") + after
 
         stack_section = ""
         if len(stack) > 1:
