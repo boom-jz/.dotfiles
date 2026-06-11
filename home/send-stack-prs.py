@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Send stacked PRs using sapling bookmarks as stable branch names."""
+"""
+Send stacked PRs using sapling bookmarks as stable branch names.
+
+Usage: `python3 send-stack-prs.py`, run from any directory.
+"""
 
 import json
 import re
