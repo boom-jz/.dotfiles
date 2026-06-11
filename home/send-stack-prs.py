@@ -301,7 +301,7 @@ def push_and_sync_prs(
         if entry.pr_number is not None:
             # Move sl pr link to the new PR head when push advanced the tip.
             if entry.push_hash != entry.hash and entry.pr_linked:
-                run(["sl", "pr", "unlink", "-r", entry.hash, entry.pr_number])
+                run(["sl", "pr", "unlink", "-r", entry.hash])
                 run(["sl", "pr", "link", "-r", entry.push_hash, entry.pr_number])
                 entry.hash = entry.push_hash
             print(_d("exists"))
