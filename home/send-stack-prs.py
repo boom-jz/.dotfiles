@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Send stacked PRs using sapling bookmarks as stable branch names.
+Send stacked PRs using sl pr link as the sole source of truth for slot identity.
 Usage: python3 send-stack-prs.py [-c]
-  -c / --create  Create new PRs for unpaired slots (default: push-only)
+  -c / --create  Create a new PR at HEAD if none exists there (default: push-only)
 """
 
 import argparse
@@ -18,9 +18,6 @@ BEGIN_STACK = "<!--- BEGIN PR STACK DESCRIPTION SECTION --->"
 END_STACK = "<!---  END PR STACK DESCRIPTION SECTION --->"
 
 DEFAULT_BRANCH = "main"
-
-# Auto-created bookmarks — only become slots when they also have a linked PR
-_AUTO_BM_RE = re.compile(r"^book-[0-9a-f]{8}$")
 
 # ── terminal colors ──────────────────────────────────────────────────────────
 _TTY = sys.stdout.isatty()
@@ -89,20 +86,19 @@ def run(args: list[str], *, stderr=None) -> None:
 
 @dataclass
 class StackEntry:
-    hash: str       # identity commit for this slot (where bookmark / pr link lives)
-    push_hash: str  # tip pushed to branch (last commit before next slot, or HEAD)
-    bookmark: str   # sapling local bookmark (may be empty after rebase)
+    hash: str        # identity commit (where sl pr link lives)
+    push_hash: str   # tip pushed to branch (last commit before next slot, or HEAD)
     pr_number: Optional[str]
     pr_linked: bool  # True when pr_number was read from sl pr link on this commit
     desc: str
-    branch: str = field(default="")  # resolved git branch name
+    branch: str = field(default="")  # resolved remote branch name
 
 
 # ── stack building ───────────────────────────────────────────────────────────
 
 
-def get_all_stack_commits() -> list[tuple[str, str, str, str]]:
-    """Return ALL commits bottom→top as (hash, pr_number, bookmarks_raw, desc)."""
+def get_all_stack_commits() -> list[tuple[str, str, str]]:
+    """Return ALL commits bottom→top as (hash, pr_number, desc)."""
     raw = cmd(
         [
             "sl",
@@ -111,15 +107,15 @@ def get_all_stack_commits() -> list[tuple[str, str, str, str]]:
             "bottom()::.",
             "-y",
             "-T",
-            "{node},{github_pull_request_number},{bookmarks},{desc|firstline}\n",
+            "{node},{github_pull_request_number},{desc|firstline}\n",
         ]
     )
     result = []
     for line in raw.splitlines():
         if not line:
             continue
-        parts = line.split(",", maxsplit=3)
-        if len(parts) == 4:
+        parts = line.split(",", maxsplit=2)
+        if len(parts) == 3:
             result.append(tuple(parts))
     return result
 
@@ -127,39 +123,31 @@ def get_all_stack_commits() -> list[tuple[str, str, str, str]]:
 def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
     """Build PR slots from commits.
 
-    A slot is a commit that:
-    - has a linked PR (via sl pr link), OR
-    - has a user-defined bookmark (auto-created book-{hash8} are excluded
-      unless they also carry a linked PR)
-
-    push_hash = last commit before the next slot, so all intermediate commits
-    are included in this slot's branch push range.
+    A slot is any commit with an sl pr link (github_pull_request_number set).
+    push_hash = last commit before the next slot, or HEAD for the final slot.
+    Commits between slots are folded into the lower slot's push range.
     """
     slot_indices = [
-        i
-        for i, (h, pr, bm, d) in enumerate(all_commits)
-        if pr.strip()
-        or (bm.strip() and not _AUTO_BM_RE.match(bm.strip().split()[0]))
+        i for i, (h, pr, d) in enumerate(all_commits) if pr.strip()
     ]
 
     entries = []
     for j, idx in enumerate(slot_indices):
-        h, pr_raw, bm_raw, desc = all_commits[idx]
-        bookmark = bm_raw.strip().split()[0] if bm_raw.strip() else ""
-        pr = pr_raw.strip() if pr_raw.strip() else None
+        h, pr_raw, desc = all_commits[idx]
+        pr = pr_raw.strip()
 
-        if j + 1 < len(slot_indices):
-            push_hash = all_commits[slot_indices[j + 1] - 1][0]
-        else:
-            push_hash = all_commits[-1][0]
+        push_hash = (
+            all_commits[slot_indices[j + 1] - 1][0]
+            if j + 1 < len(slot_indices)
+            else all_commits[-1][0]
+        )
 
         entries.append(
             StackEntry(
                 hash=h,
                 push_hash=push_hash,
-                bookmark=bookmark,
                 pr_number=pr,
-                pr_linked=bool(pr),
+                pr_linked=True,
                 desc=desc,
             )
         )
@@ -168,58 +156,67 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
 
 
 def resolve_branches(stack: list[StackEntry], prs_by_number: dict[str, dict]) -> None:
-    """Resolve each entry's effective git branch name.
+    """Resolve each entry's remote branch name from its linked PR.
 
-    Priority:
-    1. Sapling bookmark (stable local name)
-    2. Existing PR's headRefName (fallback when no local bookmark after rebase)
+    For new slots (no PR yet), generate a branch name; the PR will be created
+    during push. sl pr link is the source of truth — no local sapling bookmarks.
     """
     for entry in stack:
-        if entry.bookmark:
-            entry.branch = entry.bookmark
-        elif entry.pr_number and entry.pr_number in prs_by_number:
-            entry.branch = prs_by_number[entry.pr_number]["headRefName"]
-            url = prs_by_number[entry.pr_number].get("url", "")
-            pr_link = _link(url, f"#{entry.pr_number}") if url else f"#{entry.pr_number}"
-            print(
-                f"  {_d(entry.hash[:10])}  no bookmark → using {_c(entry.branch)} from PR {_y(pr_link)}"
-            )
+        if entry.pr_number:
+            pr_data = prs_by_number.get(entry.pr_number)
+            if pr_data:
+                entry.branch = pr_data["headRefName"]
+            else:
+                # PR closed or merged — use generated name as fallback
+                entry.branch = f"book-{entry.hash[:8]}"
+                print(
+                    f"  {_d(entry.hash[:10])}  PR #{entry.pr_number} not found (closed?) "
+                    f"→ {_c(entry.branch)}"
+                )
         else:
-            entry.branch = ""  # unresolvable without -c
+            # New slot — branch will be created when the PR is created
+            entry.branch = f"book-{entry.hash[:8]}"
 
 
 def ensure_head_is_pr_slot(
     all_commits: list[tuple], stack: list[StackEntry], create_mode: bool
 ) -> list[StackEntry]:
-    """If HEAD is not covered by any slot, handle it.
+    """Ensure HEAD is represented in the stack.
 
     - HEAD already a slot: no-op.
-    - HEAD has explicit identity (bookmark/linked PR): rebuild stack to pick it up.
-    - Existing bookmarks define boundaries: fold HEAD into last slot (no new slot).
-    - No bookmarks anywhere + create_mode: create a new bookmark at HEAD.
-    - No bookmarks anywhere + not create_mode: return [] so main() can error.
+    - HEAD has no PR link + not create_mode: fold into last slot's push range
+      (push_hash is already HEAD from build_stack). Returns [] when no slots exist.
+    - HEAD has no PR link + create_mode: add HEAD as a new slot. If prior slots
+      exist, trim the last slot's push range to stop before HEAD.
     """
-    head_hash = all_commits[-1][0] if all_commits else ""
+    if not all_commits:
+        return stack
+
+    head_hash = all_commits[-1][0]
+
     if any(e.hash == head_hash for e in stack):
         return stack
 
-    head_pr = cmd(["sl", "log", "-r", ".", "-T", "{github_pull_request_number}"]).strip()
-    head_bm = cmd(["sl", "log", "-r", ".", "-T", "{bookmarks}"]).strip()
-
-    if head_pr or head_bm:
-        return build_stack(all_commits)
-
-    if any(e.bookmark for e in stack):
-        # Bookmarks define slot boundaries — HEAD belongs to last slot's range
+    if not create_mode:
+        # Without -c, fold HEAD into last slot (push_hash already = HEAD).
+        # If there are no slots at all, return [] so main() can surface the error.
         return stack
 
-    if not create_mode:
-        return []
+    # create_mode: make HEAD its own slot.
+    _, _, head_desc = all_commits[-1]
+    new_entry = StackEntry(
+        hash=head_hash,
+        push_hash=head_hash,
+        pr_number=None,
+        pr_linked=False,
+        desc=head_desc,
+    )
 
-    new_bookmark = f"book-{head_hash[:8]}"
-    print(f"  HEAD has no bookmark — creating {_c(new_bookmark)}")
-    run(["sl", "bookmark", new_bookmark])
-    return build_stack(get_all_stack_commits())
+    if stack:
+        # The previous last slot was pushing up to HEAD; trim it to just before HEAD.
+        stack[-1].push_hash = all_commits[-2][0] if len(all_commits) >= 2 else stack[-1].hash
+
+    return stack + [new_entry]
 
 
 # ── PR sync ──────────────────────────────────────────────────────────────────
@@ -267,7 +264,11 @@ def push_and_sync_prs(
     for i, entry in reversed(list(enumerate(stack))):
         idx_tag = _d(f"[{i + 1}/{n}]".ljust(idx_w))
         pr_label = f"#{entry.pr_number}" if entry.pr_number else "(new)"
-        pr_data = prs_by_branch.get(entry.branch) or {}
+        pr_data = (
+            prs_by_branch.get(entry.branch)
+            or (prs_by_branch.get(entry.pr_number) if entry.pr_number else None)
+            or {}
+        )
         url = pr_data.get("url", "")
         pr_link = _link(url, pr_label) if url else pr_label
         pr_pad = " " * (pr_w - len(pr_label))
@@ -297,18 +298,12 @@ def push_and_sync_prs(
         push_col = _g(push_label) if pushed else _d(push_label)
         print(f"{push_col}{' ' * (push_w - len(push_label))}", end="  ", flush=True)
 
-        if entry.pr_number is not None or entry.branch in prs_by_branch:
-            if entry.pr_number is None:
-                entry.pr_number = str(prs_by_branch[entry.branch]["number"])
-            # sl pr link is source of truth: ensure exactly one commit linked per PR.
-            # If the link wasn't on this commit (found via branch fallback), update it.
-            if not entry.pr_linked:
-                run(["sl", "pr", "link", "-r", entry.hash, entry.pr_number])
-                entry.pr_linked = True
+        if entry.pr_number is not None:
+            # sl pr link is source of truth — link is already on this commit.
             print(_d("exists"))
             continue
 
-        # Only reachable when create_mode=True (validated upfront otherwise)
+        # Only reachable when create_mode=True (validated upfront otherwise).
         base = stack[i - 1].branch if i > 0 else DEFAULT_BRANCH
         title = (entry.desc or "untitled").split("\n")[0]
         pr_url = cmd(
@@ -457,7 +452,7 @@ def main() -> None:
         "-c",
         "--create",
         action="store_true",
-        help="Create new PRs for slots without one (default: push-only, error if slot lacks PR)",
+        help="Create a new PR at HEAD if none exists there (default: push-only, error if any slot lacks a PR)",
     )
     args = parser.parse_args()
     create_mode: bool = args.create
@@ -485,13 +480,10 @@ def main() -> None:
     stack = ensure_head_is_pr_slot(all_commits, stack, create_mode)
 
     if not stack:
-        if not create_mode:
-            print(
-                f"  {_y('No PRs found in stack.')} Run with {_b('-c')} / {_b('--create')} to create."
-            )
-        else:
-            print("  No commits in stack. Nothing to do.")
-        sys.exit(0)
+        print(
+            f"  {_y('No PRs found in stack.')} Run with {_b('-c')} / {_b('--create')} to create."
+        )
+        sys.exit(1)
 
     resolve_branches(stack, prs_by_number)
 
@@ -546,4 +538,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    """
+    """
     main()
