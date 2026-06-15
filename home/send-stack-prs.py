@@ -124,8 +124,10 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
     """Build PR slots from commits.
 
     A slot is any commit with an sl pr link (github_pull_request_number set).
-    push_hash = last commit before the next slot, or HEAD for the final slot.
-    Commits between slots are folded into the lower slot's push range.
+    push_hash = last commit before the next slot; for the final slot push_hash
+    = the slot's own hash. Commits between two slots fold into the lower slot's
+    push range. Commits above the last slot are not touched — use --relink to
+    reassign PR boundaries.
     """
     slot_indices = [i for i, (h, pr, d) in enumerate(all_commits) if pr.strip()]
 
@@ -134,11 +136,10 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
         h, pr_raw, desc = all_commits[idx]
         pr = pr_raw.strip()
 
-        push_hash = (
-            all_commits[slot_indices[j + 1] - 1][0]
-            if j + 1 < len(slot_indices)
-            else all_commits[-1][0]
-        )
+        if j + 1 < len(slot_indices):
+            push_hash = all_commits[slot_indices[j + 1] - 1][0]
+        else:
+            push_hash = h  # last slot pushes only its own commit
 
         entries.append(
             StackEntry(
@@ -179,15 +180,12 @@ def resolve_branches(stack: list[StackEntry], prs_by_number: dict[str, dict]) ->
 def ensure_head_is_pr_slot(
     all_commits: list[tuple], stack: list[StackEntry], create_mode: bool
 ) -> list[StackEntry]:
-    """Ensure HEAD is represented in the stack.
+    """With -c, add HEAD as a new slot if it has no PR link.
 
-    - HEAD already a slot: no-op.
-    - HEAD has no PR link + not create_mode: fold into last slot's push range
-      (push_hash is already HEAD from build_stack). Returns [] when no slots exist.
-    - HEAD has no PR link + create_mode: add HEAD as a new slot. If prior slots
-      exist, trim the last slot's push range to stop before HEAD.
+    Without -c, the stack is used as-is — each slot pushes only up to its own
+    hash. Commits above the last slot are ignored; use --relink to move them.
     """
-    if not all_commits:
+    if not all_commits or not create_mode:
         return stack
 
     head_hash = all_commits[-1][0]
@@ -195,12 +193,6 @@ def ensure_head_is_pr_slot(
     if any(e.hash == head_hash for e in stack):
         return stack
 
-    if not create_mode:
-        # Without -c, fold HEAD into last slot (push_hash already = HEAD).
-        # If there are no slots at all, return [] so main() can surface the error.
-        return stack
-
-    # create_mode: make HEAD its own slot.
     _, _, head_desc = all_commits[-1]
     new_entry = StackEntry(
         hash=head_hash,
@@ -209,13 +201,6 @@ def ensure_head_is_pr_slot(
         pr_linked=False,
         desc=head_desc,
     )
-
-    if stack:
-        # The previous last slot was pushing up to HEAD; trim it to just before HEAD.
-        stack[-1].push_hash = (
-            all_commits[-2][0] if len(all_commits) >= 2 else stack[-1].hash
-        )
-
     return stack + [new_entry]
 
 
