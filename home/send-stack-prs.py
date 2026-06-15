@@ -124,10 +124,9 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
     """Build PR slots from commits.
 
     A slot is any commit with an sl pr link (github_pull_request_number set).
-    push_hash = last commit before the next slot; for the final slot push_hash
-    = the slot's own hash. Commits between two slots fold into the lower slot's
-    push range. Commits above the last slot are not touched — use --relink to
-    reassign PR boundaries.
+    push_hash = the slot's own hash. The PR-linked commit IS the PR head; it is
+    also the base for the next PR in the stack. Unlinked commits (between or
+    above slots) are not pushed — use --relink or -c to manage boundaries.
     """
     slot_indices = [i for i, (h, pr, d) in enumerate(all_commits) if pr.strip()]
 
@@ -136,10 +135,7 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
         h, pr_raw, desc = all_commits[idx]
         pr = pr_raw.strip()
 
-        if j + 1 < len(slot_indices):
-            push_hash = all_commits[slot_indices[j + 1] - 1][0]
-        else:
-            push_hash = h  # last slot pushes only its own commit
+        push_hash = h  # each slot pushes exactly its own commit
 
         entries.append(
             StackEntry(
@@ -284,11 +280,7 @@ def push_and_sync_prs(
         print(f"{push_col}{' ' * (push_w - len(push_label))}", end="  ", flush=True)
 
         if entry.pr_number is not None:
-            # Move sl pr link to the new PR head when push advanced the tip.
-            if entry.push_hash != entry.hash and entry.pr_linked:
-                run(["sl", "pr", "unlink", "-r", entry.hash])
-                run(["sl", "pr", "link", "-r", entry.push_hash, entry.pr_number])
-                entry.hash = entry.push_hash
+            # sl pr link stays on the identity commit (entry.hash). Use --relink to move it.
             print(_d("exists"))
             continue
 
@@ -315,9 +307,8 @@ def push_and_sync_prs(
         )
         pr_number = parse_pr_number_from_url(pr_url)
         print(_ok(f"created {_y(_link(pr_url, '#' + pr_number))}"))
-        run(["sl", "pr", "link", "-r", entry.push_hash, pr_number])
+        run(["sl", "pr", "link", "-r", entry.hash, pr_number])
         entry.pr_number = pr_number
-        entry.hash = entry.push_hash
         entry.pr_linked = True
 
 
