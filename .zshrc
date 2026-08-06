@@ -32,9 +32,4 @@ alias venv='source .venv/bin/activate'
 alias vexit=deactivate
 alias which='alias | /usr/bin/which --tty-only --read-alias --show-dot --show-tilde'
 alias which-command=whence
-alias itest='./gradlew :integrationTest --tests'
-alias test='./gradlew :test --tests'
 
-migration() { cd /Users/jz/repo/alumni/alumni && ./gradlew createMigration -Plabel="$1"; }
-
-alias pr='python3 ~/bin/pr.py'
