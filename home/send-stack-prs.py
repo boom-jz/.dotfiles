@@ -150,24 +150,54 @@ def build_stack(all_commits: list[tuple]) -> list[StackEntry]:
     return entries
 
 
-def resolve_branches(stack: list[StackEntry], prs_by_number: dict[str, dict]) -> None:
-    """Resolve each entry's remote branch name from its linked PR.
+def resolve_branches(
+    stack: list[StackEntry], repo: str, prs_by_number: dict[str, dict]
+) -> None:
+    """Resolve each entry's remote branch name from its linked PR — GitHub only.
 
-    For new slots (no PR yet), generate a branch name; the PR will be created
-    during push. sl pr link is the source of truth — no local sapling bookmarks.
+    Linked PRs missing from the open-PR list are fetched individually via
+    gh pr view (covers list limits and closed/merged PRs). A linked PR that
+    cannot be resolved, or is no longer open, is a hard error — a branch name
+    is never fabricated for a linked PR. Only new slots (no PR yet, -c) get a
+    generated name; the PR is created on that branch during push.
     """
     for entry in stack:
         if entry.pr_number:
             pr_data = prs_by_number.get(entry.pr_number)
-            if pr_data:
-                entry.branch = pr_data["headRefName"]
-            else:
-                # PR closed or merged — use generated name as fallback
-                entry.branch = f"book-{entry.hash[:8]}"
+            if pr_data is None:
+                try:
+                    pr_data = json.loads(
+                        cmd(
+                            [
+                                "gh",
+                                "pr",
+                                "view",
+                                entry.pr_number,
+                                "--json",
+                                "number,body,headRefName,baseRefName,url,state",
+                                "--repo",
+                                repo,
+                            ]
+                        )
+                    )
+                except subprocess.CalledProcessError:
+                    print(
+                        f"  {_y('error')}: PR #{entry.pr_number} "
+                        f"({_d(entry.hash[:10])}) not found on GitHub."
+                        f" Fix the link with {_b('--relink')}."
+                    )
+                    sys.exit(1)
+                prs_by_number[entry.pr_number] = pr_data
+            state = pr_data.get("state", "OPEN")
+            if state != "OPEN":
                 print(
-                    f"  {_d(entry.hash[:10])}  PR #{entry.pr_number} not found (closed?) "
-                    f"→ {_c(entry.branch)}"
+                    f"  {_y('error')}: PR #{entry.pr_number} "
+                    f"({_d(entry.hash[:10])}) is {state}, refusing to push to"
+                    f" {_c(pr_data['headRefName'])}."
+                    f" Unlink it or {_b('--relink')} to another PR."
                 )
+                sys.exit(1)
+            entry.branch = pr_data["headRefName"]
         else:
             # New slot — branch will be created when the PR is created
             entry.branch = f"book-{entry.hash[:8]}"
@@ -436,6 +466,12 @@ def main() -> None:
         help="Create a new PR at HEAD if none exists there (default: push-only, error if any slot lacks a PR)",
     )
     parser.add_argument(
+        "-s",
+        "--skip-branch-management",
+        action="store_true",
+        help="Push only — skip fixing PR base branches and stack descriptions",
+    )
+    parser.add_argument(
         "-r",
         "--relink",
         nargs=2,
@@ -508,7 +544,7 @@ def main() -> None:
         )
         sys.exit(1)
 
-    resolve_branches(stack, prs_by_number)
+    resolve_branches(stack, repo, prs_by_number)
 
     # Without -c every slot must already have a linked PR
     if not create_mode:
@@ -548,11 +584,14 @@ def main() -> None:
     print(f"  {rule}")
     _section("Pushing")
     push_and_sync_prs(stack, repo, pr_template, prs_by_branch, create_mode)
-    _section("Fixing base branches")
-    prs_by_branch, prs_by_number = fetch_existing_prs(repo)
-    fix_base_branches(stack, repo, prs_by_number)
-    _section("Updating descriptions")
-    update_stack_descriptions(stack, repo, prs_by_branch, prs_by_number)
+    if args.skip_branch_management:
+        print(f"  {_d('skipped base branch / description management (-s)')}")
+    else:
+        _section("Fixing base branches")
+        prs_by_branch, prs_by_number = fetch_existing_prs(repo)
+        fix_base_branches(stack, repo, prs_by_number)
+        _section("Updating descriptions")
+        update_stack_descriptions(stack, repo, prs_by_branch, prs_by_number)
     print(
         _ok(
             _b("Done")
